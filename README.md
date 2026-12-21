@@ -413,6 +413,9 @@ import { Pool } from "pg";
 import { config } from "./config";
 
 export const pool = new Pool({ connectionString: config.DATABASE_URL, max: 10 });
+
+// An idle connection dropping must not crash the process
+pool.on("error", (err) => console.error("postgres pool error", err));
 ```
 
 ### 8.6 `src/s3.ts`
@@ -718,7 +721,8 @@ export async function startApi() {
 
   app.setErrorHandler((err: any, _req, reply) => {
     const status = err.statusCode ?? (err.name === "ZodError" ? 400 : 500);
-    reply.code(status).send({ error: err.message });
+    if (status >= 500) app.log.error(err);
+    reply.code(status).send({ error: status >= 500 ? "internal error" : err.message });
   });
 
   // ---- Mailboxes ----
@@ -1369,6 +1373,93 @@ Postfix retries on a 451 response, so a brief app restart does not lose inbound 
 - [ ] Open-relay test passes (Section 13.5)
 - [ ] `unattended-upgrades` enabled for security patches
 - [ ] HTML email is sanitized before it is rendered anywhere
+
+---
+
+## 20. Hardening and error recovery
+
+No setup prevents every attack or error. These steps reduce the risk and help you recover quickly. Run them as root after Step 10.
+
+### 20.1 API rate limiting (Nginx)
+
+```bash
+echo 'limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;' > /etc/nginx/conf.d/ratelimit.conf
+sed -i '/proxy_pass http:\/\/127.0.0.1:3000;/i\        limit_req zone=api burst=30 nodelay;\n        limit_req_status 429;' /etc/nginx/sites-available/mail.example.com
+nginx -t && systemctl reload nginx
+```
+
+Run the `sed` command only once. Your app should retry after a `429`.
+
+### 20.2 Postfix connection limits
+
+```bash
+postconf -e "smtpd_client_connection_count_limit = 20"
+postconf -e "smtpd_client_connection_rate_limit = 60"
+postconf -e "smtpd_client_message_rate_limit = 100"
+postconf -e "smtpd_helo_required = yes"
+postconf -e "disable_vrfy_command = yes"
+systemctl reload postfix
+```
+
+Rates are per client per minute. Localhost is exempt by default.
+
+### 20.3 Swap space (helps avoid out-of-memory crashes)
+
+```bash
+fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+```
+
+### 20.4 Health check with automatic restart
+
+```bash
+cat >/usr/local/bin/mail-health.sh <<'EOF'
+#!/bin/sh
+for s in postgresql redis-server rspamd nginx mailserver; do
+  systemctl list-unit-files "$s.service" | grep -q "$s" || continue
+  systemctl is-active --quiet "$s" || { logger -p user.err "mail-health: restarting $s"; systemctl restart "$s"; }
+done
+postfix status >/dev/null 2>&1 || { logger -p user.err "mail-health: restarting postfix"; systemctl restart postfix; }
+[ "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -lt 85 ] || logger -p user.err "mail-health: disk above 85%"
+[ "$(postqueue -j | wc -l)" -lt 100 ] || logger -p user.err "mail-health: mail queue above 100"
+EOF
+chmod 755 /usr/local/bin/mail-health.sh
+echo '*/5 * * * * root /usr/local/bin/mail-health.sh' > /etc/cron.d/mail-health
+```
+
+This writes warnings to the system log only. For notifications, add the alarms below.
+
+### 20.5 AWS alarms
+
+- CloudWatch alarm on `StatusCheckFailed_System` with the **recover** action.
+- CloudWatch alarms for CPU credit balance, and for SES bounce and complaint rates, sending email through SNS.
+- An AWS Budgets alert for unexpected cost.
+- MFA on every AWS login, and GuardDuty if the budget allows.
+
+### 20.6 Attachment virus scanning (optional)
+
+ClamAV needs more memory, so use at least a `t3.medium` (4 GB).
+
+```bash
+apt -y install clamav-daemon
+systemctl enable --now clamav-freshclam clamav-daemon
+cat >/etc/rspamd/local.d/antivirus.conf <<'EOF'
+clamav {
+  type = "clamav";
+  servers = "/var/run/clamav/clamd.ctl";
+  symbol = "CLAM_VIRUS";
+  action = "reject";
+}
+EOF
+systemctl restart rspamd
+```
+
+### 20.7 Still needed before real users
+
+- Per-user logins and per-domain permissions. One API token currently opens every mailbox.
+- HTML sanitising in your user interface (see Section 8.9).
+- Bounce and complaint handling from SES.
+- A tested restore of your database backup.
 
 ---
 
