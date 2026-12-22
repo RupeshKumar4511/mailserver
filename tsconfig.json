@@ -4,7 +4,7 @@
     // File Layout
     // "outDir": "./dist",
    "target": "ES2022",
-    "module": "es6",
+    "module": "commonjs",
     "outDir": "dist",
     "rootDir": "src",
     "types": [],
@@ -33,7 +33,7 @@
     // Recommended Options
     "strict": true,
     "jsx": "react-jsx",
-    "verbatimModuleSyntax": true,
+    "verbatimModuleSyntax": false,
     "isolatedModules": true,
     "noUncheckedSideEffectImports": true,
     "moduleDetection": "force",
