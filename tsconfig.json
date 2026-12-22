@@ -40,6 +40,6 @@
     "skipLibCheck": true,
   },
   "include": ["src"],
-  "exclude": ["node_modules",".env",""]
+  "exclude": ["node_modules",".env"]
 
 }
